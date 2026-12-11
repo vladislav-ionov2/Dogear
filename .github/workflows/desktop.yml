@@ -1,0 +1,94 @@
+# Dogear · desktop builds (Tauri). After every push to main of the private Dogear-code GitHub builds the computer app on three machines and puts
+# the installers on the Releases page under "Dogear Reader <N> — Windows, macOS, Linux":
+#   Windows: *-setup.exe (or .msi) · macOS: *.dmg (Apple and Intel) · Linux: .rpm (Fedora), .deb (Ubuntu), .AppImage (any).
+# and for the Microsoft Store: Dogear-<N>-MicrosoftStore.msix (tools/msix.mjs) — upload it in Partner Center, it cannot be installed by a click.
+# Not signed yet: Windows shows "Windows protected your PC" → More info → Run anyway; macOS: right-click → Open.
+name: Desktop
+on:
+  repository_dispatch:            # sent by Dogear-code after every push to its main (its notify.yml)
+    types: [code-pushed]
+  workflow_dispatch:              # by hand: Actions → this workflow → Run workflow
+    inputs:
+      ref:
+        description: 'Branch, tag or commit of Dogear-code'
+        default: main
+permissions:
+  contents: write
+concurrency:
+  group: desktop
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            args: ''
+          - os: windows-latest
+            args: ''
+          - os: macos-latest
+            args: '--target universal-apple-darwin'
+    if: github.event_name == 'workflow_dispatch' || github.event.client_payload.desktop == true
+    runs-on: ${{ matrix.os }}
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: 1
+      # Google sign-in in the app (tools/web.mjs puts them into the app, not into the repository)
+      GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+      GOOGLE_DESKTOP_SECRET: ${{ secrets.GOOGLE_DESKTOP_SECRET }}
+      DESKTOP_API_KEY: ${{ secrets.DESKTOP_API_KEY }}
+      NO_STRIP: true
+    steps:
+      - uses: actions/checkout@v7      # the code, from the private repository
+        with:
+          repository: ${{ github.repository_owner }}/Dogear-code
+          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+          token: ${{ secrets.CODE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Web files and app settings
+        run: npm run web
+      - name: Build
+        run: npx tauri build ${{ matrix.args }}
+      - name: Collect the installers
+        shell: bash
+        run: |
+          mkdir -p out
+          find src-tauri/target -path '*/bundle/*' -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' \) -exec cp {} out/ \;
+          # no spaces in file names ("Dogear Reader_1.0.56…" → "Dogear-Reader_1.0.56…")
+          for f in out/*; do g="${f// /-}"; [ "$f" = "$g" ] || mv "$f" "$g"; done
+          ls -la out
+          echo "APP_VERSION=$(grep -oE "VERSION = '[0-9]+" sw.js | grep -oE '[0-9]+$')" >> "$GITHUB_ENV"
+          echo "APP_NAME=$(grep -oE "name: '[^']+" js/appcfg.js | head -1 | cut -c8-)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: out/*
+      - name: Put them on the Releases page
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="desktop-v$APP_VERSION"
+          gh release create -R "$GITHUB_REPOSITORY" "$TAG" --prerelease --title "$APP_NAME $APP_VERSION — Windows, macOS, Linux" --target "$GITHUB_SHA" \
+            --notes "$APP_NAME $APP_VERSION for computers. Windows: *-setup.exe · macOS: *.dmg · Fedora: *.rpm · Ubuntu: *.deb · other Linux: *.AppImage. Not signed yet: on Windows press More info → Run anyway; on macOS right-click the app → Open." 2>/dev/null || true
+          gh release upload -R "$GITHUB_REPOSITORY" "$TAG" out/* --clobber
+      # last, so that a problem here never holds back the installers above
+      - name: Package for the Microsoft Store
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node tools/msix.mjs msix-out
+          gh release upload -R "$GITHUB_REPOSITORY" "desktop-v$APP_VERSION" msix-out/*.msix --clobber

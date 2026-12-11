@@ -1,0 +1,82 @@
+# Dogear · Android build. After every push to main of the private Dogear-code GitHub builds the Android app and puts it on the Releases page
+# (github.com/vladislav-ionov2/Dogear/releases): open that page on the phone, download the .apk, install.
+# Signing: with the secrets ANDROID_KEYSTORE (the .jks file as base64) and ANDROID_KEYSTORE_PASSWORD the build is a signed
+# release (.apk to install, .aab for Google Play) and every new version installs over the old one. Without them: a debug build.
+name: Android
+on:
+  repository_dispatch:            # sent by Dogear-code after every push to its main (its notify.yml)
+    types: [code-pushed]
+  workflow_dispatch:              # by hand: Actions → this workflow → Run workflow
+    inputs:
+      ref:
+        description: 'Branch, tag or commit of Dogear-code'
+        default: main
+permissions:
+  contents: write
+concurrency:
+  group: android
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.client_payload.android == true
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.ANDROID_KEYSTORE != '' }}
+      GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}   # Google sign-in in the app (tools/web.mjs)
+    steps:
+      - uses: actions/checkout@v7      # the code, from the private repository
+        with:
+          repository: ${{ github.repository_owner }}/Dogear-code
+          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+          token: ${{ secrets.CODE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Version and name
+        run: |
+          echo "APP_VERSION=$(grep -oP "VERSION = '\K[0-9]+" sw.js)" >> "$GITHUB_ENV"
+          echo "APP_NAME=$(grep -oP "name: '\K[^']+" js/appcfg.js | head -1)" >> "$GITHUB_ENV"
+          echo "APP_FILE=$(grep -oP "name: '\K[^']+" js/appcfg.js | head -1 | tr ' ' '-')" >> "$GITHUB_ENV"   # for file names: no spaces
+      - run: npm ci
+      - name: Web files into the app
+        run: npm run android
+      - name: Signing key from the secrets
+        if: env.HAS_KEY == 'true'
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          echo "$ANDROID_KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          mkdir -p ../out
+          if [ "$HAS_KEY" = "true" ]; then
+            ./gradlew --no-daemon assembleRelease bundleRelease
+            cp app/build/outputs/apk/release/app-release.apk "../out/$APP_FILE-$APP_VERSION.apk"
+            cp app/build/outputs/bundle/release/app-release.aab "../out/$APP_FILE-$APP_VERSION.aab"
+          else
+            ./gradlew --no-daemon assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../out/$APP_FILE-$APP_VERSION-debug.apk"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-${{ env.APP_VERSION }}
+          path: out/*
+      - name: Put it on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="android-v$APP_VERSION"
+          NOTES="$APP_NAME $APP_VERSION for Android. Download the .apk on the phone and open it to install. (.aab is for Google Play.)"
+          gh release create -R "$GITHUB_REPOSITORY" "$TAG" out/* --prerelease --title "$APP_NAME $APP_VERSION — Android" --notes "$NOTES" --target "$GITHUB_SHA" \
+            || gh release upload -R "$GITHUB_REPOSITORY" "$TAG" out/* --clobber

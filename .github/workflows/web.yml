@@ -1,0 +1,52 @@
+# Dogear · the website (GitHub Pages): vladislav-ionov2.github.io/Dogear/
+# After every push to main of the private Dogear-code: fetches the code, builds www/ with the code minified
+# (npm run web), adds privacy.html and rules.html and publishes it. Settings → Pages → Source must be "GitHub Actions".
+name: Website
+on:
+  repository_dispatch:            # sent by Dogear-code after every push to its main (its notify.yml)
+    types: [code-pushed]
+  workflow_dispatch:              # by hand: Actions → Website → Run workflow
+    inputs:
+      ref:
+        description: 'Branch, tag or commit of Dogear-code'
+        default: main
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.client_payload.web == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7      # the code, from the private repository
+        with:
+          repository: ${{ github.repository_owner }}/Dogear-code
+          ref: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+          token: ${{ secrets.CODE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Website files (minified)
+        run: |
+          npm run web
+          cp privacy.html rules.html www/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: www
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
